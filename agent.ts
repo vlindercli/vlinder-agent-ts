@@ -1,93 +1,75 @@
 // Hello Agent — a starter Vlinder agent in TypeScript (Bun).
 //
-// Demonstrates all bridge helper functions. The main logic uses KV storage
-// (to remember the user's name) and inference (for fun facts). The remaining
-// helpers are defined so you can see how to call every service.
+// Greets users, remembers names across sessions via KV storage,
+// and fetches fun facts via LLM inference.
 
-const BRIDGE_URL =
-  process.env.VLINDER_BRIDGE_URL || "http://host.containers.internal:9000";
+const KV_BASE = "http://sqlite-kv.vlinder.local:3544";
+const INFER_BASE = "http://ollama.vlinder.local:3544";
+const INFER_MODEL = "phi3";
+const NAME_PATH = "/user/name";
 
 // ---------------------------------------------------------------------------
-// Bridge helpers — one function per SDK operation
+// Platform service clients
 // ---------------------------------------------------------------------------
 
-async function bridgeCall(path: string, body: Record<string, unknown>): Promise<string> {
-  const resp = await fetch(`${BRIDGE_URL}${path}`, {
+async function kvGet(path: string): Promise<string> {
+  const resp = await fetch(`${KV_BASE}/get`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ path }),
   });
   return resp.text();
 }
 
+async function kvPut(path: string, content: string): Promise<void> {
+  await fetch(`${KV_BASE}/put`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path, content }),
+  });
+}
+
 async function infer(prompt: string, maxTokens = 256): Promise<string> {
-  return bridgeCall("/infer", { model: "phi3", prompt, max_tokens: maxTokens });
-}
-
-async function embed(text: string): Promise<string> {
-  return bridgeCall("/embed", { model: "phi3", text });
-}
-
-async function kvGet(path: string): Promise<string> {
-  return bridgeCall("/kv/get", { path });
-}
-
-async function kvPut(path: string, content: string): Promise<string> {
-  const encoded = btoa(content);
-  return bridgeCall("/kv/put", { path, content: encoded });
-}
-
-async function kvList(prefix: string): Promise<string> {
-  return bridgeCall("/kv/list", { path: prefix });
-}
-
-async function kvDelete(path: string): Promise<string> {
-  return bridgeCall("/kv/delete", { path });
-}
-
-async function vectorStore(key: string, vector: number[], metadata: string): Promise<string> {
-  return bridgeCall("/vector/store", { key, vector, metadata });
-}
-
-async function vectorSearch(vector: number[], limit = 5): Promise<string> {
-  return bridgeCall("/vector/search", { vector, limit });
-}
-
-async function vectorDelete(key: string): Promise<string> {
-  return bridgeCall("/vector/delete", { key });
-}
-
-async function delegate(agent: string, input: string): Promise<string> {
-  return bridgeCall("/delegate", { agent, input });
-}
-
-async function wait(handle: string): Promise<string> {
-  return bridgeCall("/wait", { handle });
+  const resp = await fetch(`${INFER_BASE}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: INFER_MODEL,
+      messages: [{ role: "user", content: prompt }],
+      max_tokens: maxTokens,
+    }),
+  });
+  const result = await resp.json() as any;
+  return result.choices[0].message.content;
 }
 
 // ---------------------------------------------------------------------------
 // Agent logic
 // ---------------------------------------------------------------------------
 
-async function handleMessage(userInput: string): Promise<string> {
-  const text = userInput.trim().toLowerCase();
+async function invoke(userInput: string): Promise<string> {
+  const text = userInput.trim();
+  const lower = text.toLowerCase();
 
-  if (text.startsWith("my name is ")) {
-    const name = userInput.trim().slice("my name is ".length);
-    await kvPut("/user/name", name);
+  if (!text) {
+    return "Hello! Tell me your name with: my name is <name>";
+  }
+
+  if (lower.startsWith("my name is ")) {
+    const name = text.slice("my name is ".length).trim();
+    await kvPut(NAME_PATH, name);
     return `Nice to meet you, ${name}! I'll remember that.`;
   }
 
-  if (["who am i", "who am i?", "what is my name", "what is my name?"].includes(text)) {
+  if (["who am i", "who am i?", "what is my name", "what is my name?"].includes(lower)) {
     try {
-      const name = await kvGet("/user/name");
-      return `You're ${name}!`;
-    } catch {
-      return "I don't know your name yet. Tell me with: my name is <name>";
-    }
+      const name = (await kvGet(NAME_PATH)).trim().replace(/^"|"$/g, "");
+      if (name) return `You're ${name}!`;
+    } catch {}
+    return "I don't know your name yet. Tell me with: my name is <name>";
   }
 
-  if (text === "surprise me" || text === "surprise me!") {
+  if (lower === "surprise me" || lower === "surprise me!" || lower === "fun fact") {
     try {
       return await infer("Tell me a short, surprising fun fact in one sentence.");
     } catch (e: any) {
@@ -96,11 +78,10 @@ async function handleMessage(userInput: string): Promise<string> {
   }
 
   try {
-    const name = await kvGet("/user/name");
-    return `Hello, ${name}! Say 'surprise me' for a fun fact, or tell me something.`;
-  } catch {
-    return "Hello! Tell me your name with: my name is <name>";
-  }
+    const name = (await kvGet(NAME_PATH)).trim().replace(/^"|"$/g, "");
+    if (name) return `Hello, ${name}! Say 'surprise me' for a fun fact, or tell me something.`;
+  } catch {}
+  return "Hello! Tell me your name with: my name is <name>";
 }
 
 // ---------------------------------------------------------------------------
@@ -116,15 +97,15 @@ const server = Bun.serve({
       return new Response("ok");
     }
 
-    if (req.method !== "POST") {
-      return new Response("expected POST", { status: 405 });
+    if (req.method === "POST" && url.pathname === "/invoke") {
+      const body = await req.text();
+      const response = await invoke(body);
+      return new Response(response, {
+        headers: { "Content-Type": "text/plain" },
+      });
     }
 
-    const body = await req.text();
-    const response = await handleMessage(body);
-    return new Response(response, {
-      headers: { "Content-Type": "text/plain" },
-    });
+    return new Response("not found", { status: 404 });
   },
 });
 
